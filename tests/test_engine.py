@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import torch
 
-from engine import decode_step, generate
+from engine import cached_generate, decode_step, generate
 
 
 class DecodeStepTest(unittest.TestCase):
@@ -33,3 +33,16 @@ class GenerateTest(unittest.TestCase):
 
     def test_zero_new_tokens(self):
         self.assertEqual(generate(None, [1, 2, 3], 0), [])
+
+    @patch("engine.cached_decode_step")
+    def test_cached_generation_carries_cache_and_returns_every_token(self, mock_decode):
+        prefill_cache, decode_cache = object(), object()
+        mock_decode.side_effect = [(2, prefill_cache), (3, decode_cache)]
+
+        result = cached_generate(None, [1, 0], 2)
+
+        self.assertEqual(result, ([2, 3], decode_cache))
+        self.assertEqual(
+            [call.args[1] for call in mock_decode.call_args_list], [[1, 0], [2]]
+        )
+        self.assertIs(mock_decode.call_args_list[1].kwargs["cache"], prefill_cache)

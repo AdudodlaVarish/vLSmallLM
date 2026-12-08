@@ -76,7 +76,7 @@ def cached_generate(
     generated_ids = []
     for _ in range(max_new_tokens):
         next_id, cache = cached_decode_step(model, step_ids, cache=cache)
+        generated_ids.append(next_id)
         step_ids = [next_id]
 
     return generated_ids, cache
-    

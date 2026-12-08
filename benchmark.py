@@ -5,22 +5,25 @@ from time import perf_counter
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from engine import generate
+from engine import cached_generate, generate
 
 
-def timed_generate(model, prompt_ids, max_new_tokens):
+def timed_generate(model, prompt_ids, max_new_tokens, *, use_cache):
     device = model.device
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     start = perf_counter()
-    generated_ids = generate(model, prompt_ids, max_new_tokens)
+    if use_cache:
+        generated_ids, _ = cached_generate(model, prompt_ids, max_new_tokens)
+    else:
+        generated_ids = generate(model, prompt_ids, max_new_tokens)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     return len(generated_ids), perf_counter() - start
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Compare uncached and cached generation")
     parser.add_argument("--model", default="meta-llama/Llama-3.2-1B")
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--max-new-tokens", type=int, default=32)
@@ -38,24 +41,29 @@ def main():
     dtype = torch.float16 if device.type == "cuda" else torch.float32
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(device).eval()
 
-    for _ in range(args.warmup):
-        generate(model, prompt_ids, args.max_new_tokens)
-
-    latencies = []
-    total_tokens = 0
-    for _ in range(args.runs):
-        token_count, elapsed = timed_generate(model, prompt_ids, args.max_new_tokens)
-        total_tokens += token_count
-        latencies.append(elapsed)
-
-    first_token_latencies = [
-        timed_generate(model, prompt_ids, 1)[1] for _ in range(args.runs)
-    ]
     print(f"{args.model} on {device} ({dtype})")
-    print(f"{len(prompt_ids)} prompt tokens, {total_tokens} output tokens across {args.runs} runs")
-    print(f"Median generation latency: {median(latencies) * 1000:.1f} ms")
-    print(f"Median first-token latency (separate run): {median(first_token_latencies) * 1000:.1f} ms")
-    print(f"Throughput (including first token): {total_tokens / sum(latencies):.1f} tokens/s")
+    print(f"{len(prompt_ids)} prompt tokens, {args.max_new_tokens} requested output tokens")
+    for label, use_cache in (("Uncached", False), ("Cached", True)):
+        for _ in range(args.warmup):
+            timed_generate(model, prompt_ids, args.max_new_tokens, use_cache=use_cache)
+
+        latencies = []
+        total_tokens = 0
+        for _ in range(args.runs):
+            token_count, elapsed = timed_generate(
+                model, prompt_ids, args.max_new_tokens, use_cache=use_cache
+            )
+            total_tokens += token_count
+            latencies.append(elapsed)
+
+        first_token_latencies = [
+            timed_generate(model, prompt_ids, 1, use_cache=use_cache)[1]
+            for _ in range(args.runs)
+        ]
+        print(f"\n{label} ({total_tokens} output tokens across {args.runs} runs)")
+        print(f"Median generation latency: {median(latencies) * 1000:.1f} ms")
+        print(f"Median first-token latency (separate run): {median(first_token_latencies) * 1000:.1f} ms")
+        print(f"Throughput (including first token): {total_tokens / sum(latencies):.1f} tokens/s")
 
 
 if __name__ == "__main__":
