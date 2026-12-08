@@ -18,7 +18,7 @@ def next_logits(
         token_ids: Sequence[int]
 ):
 
-    input_ids = torch.Tensor(token_ids, dtype=torch.long, device=model.device).unsqueeze(0)
+    input_ids = torch.tensor(token_ids, dtype=torch.long, device=model.device).unsqueeze(0)
     with torch.inference_mode():
         # (B, T, vocab_size)
         output = model(input_ids=input_ids, use_cache=False)
@@ -38,7 +38,7 @@ def greedy_decode_step(
 def generate(
         model: PreTrainedModel,
         prompt_ids: Sequence[int],
-        max_new_tokens: int
+        max_new_tokens: int,
 ):
 
     running_prompt_ids = list(prompt_ids)
