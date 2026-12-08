@@ -32,6 +32,6 @@ def greedy_decode_step(
 
     return decode_step(
         token_ids,
-        lambda ids: next_logits[model, ids]
+        lambda ids: next_logits(model, ids)
     )
    
