@@ -1,5 +1,5 @@
 from collections.abc import Callable, Sequence
-from transformers import PreTrainedModel, DynamicCache
+from transformers import Cache, PreTrainedModel
 from torch import Tensor 
 
 import torch
@@ -64,6 +64,23 @@ def cached_decode_step(
 
     scores = output.logits[0, -1]
     return scores.argmax().item(), cache
+
+
+@torch.inference_mode()
+def batched_cached_decode_step(
+    model: PreTrainedModel,
+    input_ids: Tensor,
+    cache: Cache | None = None,
+) -> tuple[Tensor, Cache]:
+    """Return one next-token ID per row of an unpadded batch."""
+    if input_ids.ndim != 2 or input_ids.numel() == 0:
+        raise ValueError("input_ids must be a non-empty [batch_size, sequence_length] tensor")
+
+    input_ids = input_ids.to(model.device)
+    output = model(input_ids=input_ids, cache=cache, use_cache=True)
+    next_ids = output.logits[:, -1, :].argmax(dim=-1)
+    return next_ids, output.cache
+
 
 def cached_generate(
         model: PreTrainedModel,

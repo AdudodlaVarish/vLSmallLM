@@ -1,9 +1,10 @@
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
-from engine import cached_generate, decode_step, generate
+from engine import batched_cached_decode_step, cached_generate, decode_step, generate
 
 
 class DecodeStepTest(unittest.TestCase):
@@ -16,6 +17,22 @@ class DecodeStepTest(unittest.TestCase):
 
         self.assertEqual(decode_step([1, 0], next_logits), 2)
         self.assertEqual(received, [[1, 0]])
+
+    def test_batched_step_selects_each_rows_last_position(self):
+        model = Mock(device=torch.device("cpu"))
+        input_ids = torch.tensor([[0, 1], [1, 0]])
+        cache = object()
+        model.return_value = SimpleNamespace(
+            logits=torch.tensor([[[9.0, 0.0], [0.0, 2.0]], [[0.0, 9.0], [3.0, 0.0]]]),
+            cache=cache,
+        )
+
+        next_ids, returned_cache = batched_cached_decode_step(model, input_ids, cache=cache)
+
+        self.assertEqual(next_ids.tolist(), [1, 0])
+        self.assertIs(returned_cache, cache)
+        self.assertIs(model.call_args.kwargs["cache"], cache)
+        self.assertTrue(model.call_args.kwargs["use_cache"])
 
     
 class GenerateTest(unittest.TestCase):
