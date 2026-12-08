@@ -1,5 +1,5 @@
 from collections.abc import Callable, Sequence
-from transformers import PreTrainedModel
+from transformers import PreTrainedModel, DynamicCache
 from torch import Tensor 
 
 import torch
@@ -11,7 +11,7 @@ def decode_step(
 ) -> int: 
 
     scores = next_logits(token_ids)
-    return scores.argmax(dim=0).item()
+    return scores.argmax().item()
 
 def next_logits(
         model: PreTrainedModel,
@@ -49,4 +49,34 @@ def generate(
 
     return running_prompt_ids[starting_length:]
 
+def cached_decode_step(
+        model: PreTrainedModel,
+        token_ids : Sequence[int],
+        cache = None
+):
+
+    input_ids = torch.tensor(token_ids, dtype=torch.long, device=model.device).unsqueeze(0)
+
+    with torch.inference_mode():
+        output = model(input_ids, cache=cache, use_cache=True)
+
+    cache = output.cache
+
+    scores = output.logits[0, -1]
+    return scores.argmax().item(), cache
+
+def cached_generate(
+        model: PreTrainedModel,
+        prompt_ids: Sequence[int],
+        max_new_tokens: int,
+        cache = None
+):
+
+    step_ids = prompt_ids 
+    generated_ids = []
+    for _ in range(max_new_tokens):
+        next_id, cache = cached_decode_step(model, step_ids, cache=cache)
+        step_ids = [next_id]
+
+    return generated_ids, cache
     
