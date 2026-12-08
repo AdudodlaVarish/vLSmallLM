@@ -5,6 +5,7 @@ description = ""
 requires-python = ">=3.12"
 dependencies = [
     "huggingface-hub>=0.30,<2",
+    "jinja2>=3.1,<4",
     "safetensors>=0.5,<1",
     "tokenizers>=0.21,<1",
     "torch>=2.5,<3",
