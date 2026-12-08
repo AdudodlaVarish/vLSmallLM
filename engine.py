@@ -34,4 +34,19 @@ def greedy_decode_step(
         token_ids,
         lambda ids: next_logits(model, ids)
     )
-   
+
+def generate(
+        model: PreTrainedModel,
+        prompt_ids: Sequence[int],
+        max_new_tokens: int
+):
+
+    running_prompt_ids = list(prompt_ids)
+    starting_length = len(prompt_ids)
+    for _ in range(max_new_tokens):
+        new_token = greedy_decode_step(model, running_prompt_ids)
+        running_prompt_ids.append(new_token)
+
+    return running_prompt_ids[starting_length:]
+
+    
