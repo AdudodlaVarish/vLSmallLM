@@ -1,26 +1,31 @@
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from pathlib import Path
 
-from engine import generate
+import torch
+from huggingface_hub import snapshot_download
+from transformers import AutoTokenizer
+
+from engine import cached_generate
+from models.llama import Llama
 
 
 model_id = "meta-llama/Llama-3.2-1B"
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
-tokenizer = AutoTokenizer.from_pretrained(model_id)
-
-model = AutoModelForCausalLM.from_pretrained(
-    model_id,
-    dtype=torch.float16 if device == "cuda" else torch.float32
-).to(device)
-
-model.eval()
+checkpoint_dir = Path(
+    snapshot_download(model_id, allow_patterns=["*.json", "model.safetensors"])
+)
+tokenizer = AutoTokenizer.from_pretrained(checkpoint_dir)
+model = Llama(
+    checkpoint_dir / "model.safetensors",
+    device=device,
+    dtype=torch.float16 if device == "cuda" else torch.float32,
+)
 
 prompt = "The capital of France is"
 prompt_ids = tokenizer.encode(prompt)
 
-generated_ids = generate(
+generated_ids, _ = cached_generate(
     model,
     prompt_ids,
     max_new_tokens=30
