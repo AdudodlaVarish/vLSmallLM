@@ -7,6 +7,8 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from torch import Tensor
 
+from .kv_cache import KVCache
+
 
 def load_weight(checkpoint_path: str, key: str) -> Tensor:
     with safe_open(
@@ -170,9 +172,6 @@ def swiglu(
     return F.linear(gate * up, down_weight)
 
 
-KVCache = tuple[tuple[Tensor, Tensor], ...]
-
-
 class LlamaOutput(NamedTuple):
     logits: Tensor
     cache: KVCache | None
@@ -197,7 +196,8 @@ class Llama:
         self.num_heads = config["num_attention_heads"]
         self.num_kv_heads = config["num_key_value_heads"]
         self.norm_eps = config["rms_norm_eps"]
-        head_dim = config.get("head_dim") or config["hidden_size"] // self.num_heads
+        self.head_dim = config.get("head_dim") or config["hidden_size"] // self.num_heads
+        self.max_context_length = config["max_position_embeddings"]
 
         with safe_open(checkpoint_path, framework="pt", device="cpu") as f:
             self.weights = {
@@ -213,13 +213,44 @@ class Llama:
             else self.weights["lm_head.weight"]
         )
         self.inv_freq = rope_inv_freq(
-            head_dim=head_dim,
+            head_dim=self.head_dim,
             theta=rope.get("rope_theta", config.get("rope_theta", 500_000.0)),
             factor=rope["factor"],
             low_freq_factor=rope["low_freq_factor"],
             high_freq_factor=rope["high_freq_factor"],
             original_context_length=rope["original_max_position_embeddings"],
         ).to(self.device)
+
+    def _cache_shape(self, batch_size: int, capacity: int) -> tuple[int, ...]:
+        return (self.num_layers, 2, batch_size, self.num_kv_heads, capacity, self.head_dim)
+
+    def allocate_cache(
+        self, batch_size: int, capacity: int, *, growable: bool = False
+    ) -> KVCache:
+        """Reserve token capacity per sequence on this model's device and dtype."""
+        if batch_size < 1 or not 1 <= capacity <= self.max_context_length:
+            raise ValueError(
+                f"KV cache requires a positive batch size and capacity from 1 to "
+                f"{self.max_context_length}"
+            )
+        return KVCache(
+            self.embedding_weight.new_empty(self._cache_shape(batch_size, capacity)),
+            max_capacity=self.max_context_length,
+            growable=growable,
+        )
+
+    def reserve_cache(
+        self, batch_size: int, tokens_to_append: int, cache: KVCache | None = None
+    ) -> KVCache:
+        """Reserve space for a whole generation or a single forward pass."""
+        if cache is None:
+            return self.allocate_cache(batch_size, tokens_to_append, growable=True)
+        if not isinstance(cache, KVCache) or not cache.matches(
+            self._cache_shape(batch_size, cache.capacity), self.embedding_weight
+        ):
+            raise ValueError("KV cache must match the model shape, batch size, device, and dtype")
+        cache.reserve(cache.length + tokens_to_append)
+        return cache
 
     @torch.inference_mode()
     def __call__(
@@ -229,59 +260,67 @@ class Llama:
         cache: KVCache | None = None,
         use_cache: bool = False,
     ) -> LlamaOutput:
-
+        """Score an unpadded token batch, optionally extending a KV cache in place."""
         if input_ids.ndim != 2 or input_ids.numel() == 0:
             raise ValueError("input_ids must be a non-empty [batch_size, sequence_length] tensor")
-        if cache is not None and (
-            len(cache) != self.num_layers or cache[0][0].size(0) != input_ids.size(0)
-        ):
-            raise ValueError("cache must have one KV pair per layer for this batch size")
+        batch_size, sequence_length = input_ids.shape
+        if use_cache or cache is not None:
+            cache = self.reserve_cache(batch_size, sequence_length, cache)
 
-        past_length = cache[0][0].size(-2) if cache is not None else 0
-        total_length = past_length + input_ids.size(1)
+        past_length = cache.length if cache is not None else 0
+        total_length = past_length + sequence_length
         positions = torch.arange(past_length, total_length, device=self.device)
         # Each query can see the cached prefix and tokens through its own position.
         causal_mask = torch.arange(total_length, device=self.device) > positions[:, None]
         hidden_states = embed_tokens(input_ids.to(self.device), self.embedding_weight)
         cos, sin = rope_cos_sin(positions[None, :], self.inv_freq, hidden_states.dtype)
-        next_cache = [] if use_cache else None
-
-        weights = self.weights
         for index in range(self.num_layers):
-            layer = f"model.layers.{index}"
-            attn = f"{layer}.self_attn"
-            normed = rms_norm(
-                hidden_states, weights[f"{layer}.input_layernorm.weight"], self.norm_eps
-            )
-            q, k, v = qkv_projection(
-                normed,
-                weights[f"{attn}.q_proj.weight"],
-                weights[f"{attn}.k_proj.weight"],
-                weights[f"{attn}.v_proj.weight"],
-                self.num_heads,
-                self.num_kv_heads,
-            )
-            q, k = apply_rope(q, k, cos, sin)
-            if cache is not None:
-                past_k, past_v = cache[index]
-                k = torch.cat((past_k, k), dim=-2)
-                v = torch.cat((past_v, v), dim=-2)
-            if next_cache is not None:
-                next_cache.append((k, v))
-
-            context = grouped_query_attention(q, k, v, causal_mask)
-            hidden_states = hidden_states + F.linear(context, weights[f"{attn}.o_proj.weight"])
-
-            normed = rms_norm(
-                hidden_states, weights[f"{layer}.post_attention_layernorm.weight"], self.norm_eps
-            )
-            hidden_states = hidden_states + swiglu(
-                normed,
-                weights[f"{layer}.mlp.gate_proj.weight"],
-                weights[f"{layer}.mlp.up_proj.weight"],
-                weights[f"{layer}.mlp.down_proj.weight"],
+            hidden_states = self._decoder_layer(
+                hidden_states, index, cos, sin, causal_mask, cache
             )
 
-        hidden_states = rms_norm(hidden_states, weights["model.norm.weight"], self.norm_eps)
+        hidden_states = rms_norm(hidden_states, self.weights["model.norm.weight"], self.norm_eps)
         logits = F.linear(hidden_states, self.lm_head_weight)
-        return LlamaOutput(logits, tuple(next_cache) if next_cache is not None else None)
+        if use_cache and cache is not None:
+            cache.length = total_length
+        return LlamaOutput(logits, cache if use_cache else None)
+
+    def _decoder_layer(
+        self,
+        hidden_states: Tensor,
+        index: int,
+        cos: Tensor,
+        sin: Tensor,
+        causal_mask: Tensor,
+        cache: KVCache | None,
+    ) -> Tensor:
+        weights = self.weights
+        layer = f"model.layers.{index}"
+        attn = f"{layer}.self_attn"
+        normed = rms_norm(
+            hidden_states, weights[f"{layer}.input_layernorm.weight"], self.norm_eps
+        )
+        q, k, v = qkv_projection(
+            normed,
+            weights[f"{attn}.q_proj.weight"],
+            weights[f"{attn}.k_proj.weight"],
+            weights[f"{attn}.v_proj.weight"],
+            self.num_heads,
+            self.num_kv_heads,
+        )
+        q, k = apply_rope(q, k, cos, sin)
+        if cache is not None:
+            k, v = cache.write(index, k, v)
+
+        context = grouped_query_attention(q, k, v, causal_mask)
+        hidden_states = hidden_states + F.linear(context, weights[f"{attn}.o_proj.weight"])
+
+        normed = rms_norm(
+            hidden_states, weights[f"{layer}.post_attention_layernorm.weight"], self.norm_eps
+        )
+        return hidden_states + swiglu(
+            normed,
+            weights[f"{layer}.mlp.gate_proj.weight"],
+            weights[f"{layer}.mlp.up_proj.weight"],
+            weights[f"{layer}.mlp.down_proj.weight"],
+        )

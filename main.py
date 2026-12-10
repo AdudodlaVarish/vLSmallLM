@@ -8,32 +8,23 @@ from engine import cached_generate
 from models.llama import Llama
 
 
-model_id = "meta-llama/Llama-3.2-1B"
+def main() -> None:
+    model_id = "meta-llama/Llama-3.2-1B"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float16 if device == "cuda" else torch.float32
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+    checkpoint_dir = Path(
+        snapshot_download(model_id, allow_patterns=["*.json", "model.safetensors"])
+    )
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint_dir)
+    model = Llama(checkpoint_dir / "model.safetensors", device=device, dtype=dtype)
 
-checkpoint_dir = Path(
-    snapshot_download(model_id, allow_patterns=["*.json", "model.safetensors"])
-)
-tokenizer = AutoTokenizer.from_pretrained(checkpoint_dir)
-model = Llama(
-    checkpoint_dir / "model.safetensors",
-    device=device,
-    dtype=torch.float16 if device == "cuda" else torch.float32,
-)
+    prompt = "The capital of France is"
+    prompt_ids = tokenizer.encode(prompt)
+    generated_ids, _ = cached_generate(model, prompt_ids, max_new_tokens=30)
+    generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+    print(prompt + generated_text)
 
-prompt = "The capital of France is"
-prompt_ids = tokenizer.encode(prompt)
 
-generated_ids, _ = cached_generate(
-    model,
-    prompt_ids,
-    max_new_tokens=30
-)
-
-generated_text = tokenizer.decode(
-    generated_ids,
-    skip_special_tokens=True
-)
-
-print(prompt + generated_text)
+if __name__ == "__main__":
+    main()
