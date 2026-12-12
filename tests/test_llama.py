@@ -4,10 +4,11 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from src.engine import prefill_chunk, step
-from src.models.llama import Llama
+from src.models.llama import Llama, grouped_query_attention, prefill_attention
 from src.scheduler import Scheduler, TokenEvent
 
 
@@ -63,6 +64,37 @@ class LlamaInferenceTest(unittest.TestCase):
         self.assertIs(last.cache, cache)
         self.assertEqual(cache.length, 5)
         self.assertEqual([tensor.data_ptr() for layer in cache for tensor in layer], pointers)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.backends.cuda.is_flash_attention_available()
+        and torch.cuda.get_device_capability()[0] >= 8,
+        "requires CUDA FlashAttention",
+    )
+    def test_flash_prefill_matches_dense_logits_for_full_and_cached_chunks(self):
+        model = Llama(self.checkpoint, device="cuda", dtype=torch.float16)
+        tokens = self.tokens.to(model.device)
+
+        def dense_attention(q, k, v):
+            positions = torch.arange(q.size(-2), device=q.device)[:, None]
+            keys = torch.arange(k.size(-2), device=q.device)
+            return grouped_query_attention(q, k, v, keys > positions)
+
+        with patch("src.models.llama.prefill_attention", side_effect=dense_attention):
+            expected = model(tokens).logits
+
+        cache = model.allocate_cache(batch_size=2, capacity=8)
+        with (
+            sdpa_kernel(SDPBackend.FLASH_ATTENTION),
+            patch("src.models.llama.prefill_attention", wraps=prefill_attention) as fused,
+        ):
+            full = model(tokens).logits
+            prefix = model(tokens[:, :2], cache=cache, use_cache=True).logits
+            chunk = model(tokens[:, 2:], cache=cache, use_cache=True).logits
+
+        self.assertEqual(fused.call_count, 3 * model.num_layers)
+        self.assertEqual(cache.length, 5)
+        torch.testing.assert_close(full, expected, atol=0.002, rtol=0.02)
+        torch.testing.assert_close(torch.cat((prefix, chunk), dim=1), expected, atol=0.002, rtol=0.02)
 
     def test_fixed_cache_capacity_and_reset(self):
         cache = self.model.allocate_cache(batch_size=2, capacity=5)

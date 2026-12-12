@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 from torch import Tensor
+from torch.nn.attention.bias import causal_lower_right
 
 from .kv_cache import FixedDecodeSlot, KVCache, KVCacheSlots
 
@@ -149,6 +150,17 @@ def grouped_query_attention(
     return context.transpose(1, 2).reshape(batch_size, query_length, -1)
 
 
+def prefill_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+    query_length, key_length = q.size(-2), k.size(-2)
+    full_prompt = query_length == key_length
+    # Cached chunk queries align with the last query_length key positions.
+    bias = None if full_prompt else causal_lower_right(query_length, key_length)
+    context = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=bias, is_causal=full_prompt, enable_gqa=True
+    )
+    return context.transpose(1, 2).reshape(q.size(0), query_length, -1)
+
+
 def swiglu(
     hidden_states: Tensor, gate_weight: Tensor, up_weight: Tensor, down_weight: Tensor
 ) -> Tensor:
@@ -267,7 +279,13 @@ class Llama:
             past_length = cache.length if cache is not None else 0
             total_length = past_length + sequence_length
             positions = torch.arange(past_length, total_length, device=self.device)[None, :]
-            causal_mask = torch.arange(total_length, device=self.device) > positions[0, :, None]
+            fused_prefill = (
+                sequence_length > 1 and self.device.type == "cuda"
+                and self.embedding_weight.dtype in (torch.float16, torch.bfloat16)
+            )
+            causal_mask = None
+            if not fused_prefill:
+                causal_mask = torch.arange(total_length, device=self.device) > positions[0, :, None]
 
         hidden_states = embed_tokens(input_ids.to(self.device), self.embedding_weight)
         cos, sin = rope_cos_sin(positions, self.inv_freq, hidden_states.dtype)
@@ -318,7 +336,7 @@ class Llama:
         index: int,
         cos: Tensor,
         sin: Tensor,
-        causal_mask: Tensor,
+        causal_mask: Tensor | None,
         positions: Tensor,
         cache: KVCache | KVCacheSlots | None,
     ) -> Tensor:
@@ -338,11 +356,15 @@ class Llama:
         )
         q, k = apply_rope(q, k, cos, sin)
         if isinstance(cache, KVCacheSlots):
+            assert causal_mask is not None
             k, v = cache.write(index, k, v, positions, causal_mask.size(-1))
         elif cache is not None:
             k, v = cache.write(index, k, v)
 
-        context = grouped_query_attention(q, k, v, causal_mask)
+        if causal_mask is None:
+            context = prefill_attention(q, k, v)
+        else:
+            context = grouped_query_attention(q, k, v, causal_mask)
         hidden_states = hidden_states + F.linear(context, weights[f"{attn}.o_proj.weight"])
 
         normed = rms_norm(

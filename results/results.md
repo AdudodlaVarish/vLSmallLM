@@ -157,3 +157,23 @@ Same model, GPU, and PyTorch. Reused the offline vLLM workloads with a 2,080-tok
 | 128 → 64 + 2,048 → 32 | 71.47 → 74.00 | 40.14 → 39.07 | 20.66 / 590.93 → 20.01 / 577.65 |
 
 Scheduler initialization with the model already loaded took 15 ms eager and 531 ms with graph warmup and capture in one startup measurement.
+
+### Single-request bottleneck checks
+
+Same setup. Medians of five warmed paired runs. Greedy outputs matched within each comparison.
+
+| Workload and change | Result |
+| --- | ---: |
+| 1,024-token prefill, 128-token chunks → whole prompt | TTFT 171.55 → 168.91 ms |
+| 1,024-token whole-prompt prefill, dense attention → PyTorch FlashAttention | First-token step 166.04 → 109.59 ms |
+| 128-token prompt, graph KV width 2,080 → 192 | p95 inter-token gap 13.10 → 12.71 ms |
+
+### Fused SDPA prefill
+
+Same setup. Medians of five warmed paired runs. Production dispatch selected FlashAttention in all 16 layers for both whole-prompt and cached-chunk prefill. Greedy tokens matched dense attention.
+
+| Workload | New request TTFT (ms), dense → fused | Longest active-stream gap (ms) | Output tok/s |
+| --- | ---: | ---: | ---: |
+| 1,024 tokens, whole prompt | 166.44 → 109.47 | | |
+| 1,024 tokens, 128-token chunks | 166.75 → 151.11 | | |
+| Staggered 2,048-token prompt, 128-token chunks | 574.93 → 510.48 | 49.31 → 40.07 | 74.37 → 78.25 |
