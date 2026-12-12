@@ -1,5 +1,34 @@
-# Results
+# KV cache results
 
-| Optimization | Configuration | Result |
-| --- | --- | --- |
-| Preallocated KV cache with in-place writes | Llama 3.2 1B, FP16, RTX 4060 Laptop GPU, batch size 2, 1,024 prompt tokens per sequence, 32 decode steps | 23.245 → 21.706 ms per batched decode step vs. concatenation (6.6% lower, median of 3 warmed runs). Greedy tokens matched. |
+In-place preallocation vs. concatenation (`df36cae`). Llama 3.2 1B, FP16, RTX 4060 Laptop GPU (8 GB).
+
+Initial run at batch 2, 1,024 prompt tokens, and 32 decode steps went from 23.245 to 21.706 ms/step (6.6% lower).
+
+Medians of three warmed decode runs per path in alternating order. Seeded prompts share prefill in 128-token chunks. All greedy tokens matched.
+
+| Batch | Prompt tokens per sequence | Decode steps | Concat ms/step | Prealloc ms/step | Latency reduction |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 256 | 64 | 21.89 | 21.42 | +2.2% |
+| 1 | 1,024 | 64 | 21.67 | 21.93 | -1.2% |
+| 1 | 2,048 | 64 | 20.67 | 21.09 | -2.0% |
+| 2 | 256 | 64 | 21.97 | 21.94 | +0.1% |
+| 2 | 1,024 | 64 | 22.40 | 28.00 | -25.0% |
+| 2 | 2,048 | 64 | 26.12 | 25.55 | +2.2% |
+| 4 | 256 | 64 | 23.42 | 25.34 | -8.2% |
+| 4 | 1,024 | 32 | 21.73 | 20.22 | +6.9% |
+| 4 | 1,024 | 64 | 22.93 | 22.86 | +0.3% |
+| 4 | 1,024 | 128 | 23.73 | 25.04 | -5.5% |
+| 4 | 2,048 | 64 | 25.61 | 24.03 | +6.2% |
+| 4 | 4,096 | 64 | 33.63 | 27.01 | +19.7% |
+| 8 | 256 | 64 | 22.02 | 21.37 | +2.9% |
+| 8 | 1,024 | 64 | 23.31 | 21.23 | +8.9% |
+| 8 | 2,048 | 64 | 30.39 | 25.89 | +14.8% |
+| 8 | 4,096 | 32 | 35.48 | 25.23 | +28.9% |
+| 8 | 4,096 | 64 | 36.68 | 23.82 | +35.1% |
+| 8 | 4,096 | 128 | 38.97 | 28.08 | +27.9% |
+| 16 | 256 | 64 | 25.91 | 26.64 | -2.8% |
+| 16 | 1,024 | 64 | 27.88 | 23.55 | +15.5% |
+| 16 | 2,048 | 64 | 34.11 | 24.44 | +28.3% |
+
+The batch 8 / 4,096 / 128 case was retried with one cache path resident at a time.
+A seven-run repeat at batch 2 / 1,024 / 64 went from 24.53 to 21.84 ms/step (11.0% lower).
