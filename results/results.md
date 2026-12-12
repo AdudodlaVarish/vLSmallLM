@@ -92,3 +92,25 @@ Same model, precision, and GPU. The long prompt arrives after token 3 of a 128-t
 | 2,048 | 512 | 137.15 | 416.70 | 60.96 |
 | 2,048 | 1,024 | 249.54 | 415.05 | 59.99 |
 | 2,048 | Whole | 480.92 | 463.87 | 57.65 |
+
+## Offline vLLM baseline
+
+Same model, precision, and GPU. Both used PyTorch 2.14.0+cu132, identical seeded prompt token IDs, greedy decoding with fixed output lengths, and a 2,080-token context limit. The staggered request arrived after the first request emitted token 3. Two warmups and five timed runs per configuration. Greedy tokens matched across all runs.
+
+Custom used 128-token chunks. Local vLLM checkout `c9f30c6ebc` (build `0.35.0rc1.dev834+g6f7845a96`) used at most two active sequences, FlashAttention, CUDA graphs, and prefix caching disabled. The vLLM token budget applies to the whole scheduler step.
+
+| Prompt → output tokens | Engine | Output tok/s | TTFT by request (ms) | p95 inter-token gap (ms) | Longest gap in first stream (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 128 → 64 | Custom | 69.63 | 19.88 | 15.57 | 16.48 |
+| 128 → 64 | vLLM (2,048-token budget) | 87.80 | 21.84 | 11.88 | 12.40 |
+| 128 → 64 | vLLM (128-token budget) | 88.13 | 21.97 | 11.81 | 12.22 |
+| 1,024 → 64 | Custom | 58.88 | 167.97 | 16.22 | 16.88 |
+| 1,024 → 64 | vLLM (2,048-token budget) | 76.97 | 109.59 | 12.14 | 12.63 |
+| 1,024 → 64 | vLLM (128-token budget) | 73.41 | 149.97 | 12.04 | 12.80 |
+| 128 → 64 + 2,048 → 32 | Custom | 71.98 | 20.18 / 585.21 | 39.71 | 48.79 |
+| 128 → 64 + 2,048 → 32 | vLLM (2,048-token budget) | 101.10 | 22.10 / 255.85 | 12.20 | 221.78 |
+| 128 → 64 + 2,048 → 32 | vLLM (128-token budget) | 110.99 | 21.06 / 339.13 | 19.43 | 20.38 |
+
+The custom engine's project environment (PyTorch 2.15.0+cu132) produced 64.74, 57.20, and 68.88 output tok/s on the same three workloads.
+
+[Benchmark runner](../benchmarks/compare_vllm.py)
