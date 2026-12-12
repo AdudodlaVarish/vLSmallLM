@@ -50,3 +50,12 @@ Same model, precision, and GPU. Two requests, 32 output tokens each, with separa
 | --- | ---: | ---: | ---: |
 | 128 and 1,024 | 58.35 | 97.12 | 1.66× |
 | 512 and 2,048 | 44.03 | 63.58 | 1.44× |
+
+## Two-slot scheduler
+
+Same model, precision, and GPU. Three requests queued together with 128/1,024/384 prompt tokens and 32/12/24 output tokens. Five warmed runs. Greedy tokens matched FIFO (`3ee3842`).
+
+| Scheduler | Median output tok/s | Median time to first token by request (ms) | Median p95 inter-token latency (ms) |
+| --- | ---: | --- | ---: |
+| FIFO | 55.70 | 19.95 / 651.33 / 878.92 | 17.18 |
+| Two slots | 87.97 | 20.68 / 191.43 / 413.29 | 19.69 |

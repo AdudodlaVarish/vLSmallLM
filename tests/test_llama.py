@@ -136,61 +136,80 @@ class LlamaInferenceTest(unittest.TestCase):
         self.assertEqual(slots.lengths, (3, 2))
 
     @torch.inference_mode()
-    def test_scheduler_runs_requests_in_order_and_reuses_the_cache(self):
-        scheduler = Scheduler(self.model)
+    def test_scheduler_batches_requests_and_reuses_a_slot_while_another_is_active(self):
+        scheduler = Scheduler(self.model, capacity=8)
         expected = []
-        for prompt, token_limit in ((self.tokens[:1, :3], 3), (self.tokens[1:, :2], 2)):
+        for prompt, token_limit in (
+            (self.tokens[:1, :4], 5),
+            (self.tokens[1:, :2], 2),
+            (self.tokens[1:, 2:], 5),
+        ):
             request_id = scheduler.submit(prompt[0].tolist(), token_limit)
+            events = []
             for token_index in range(token_limit):
                 logits = self.reference(prompt, use_cache=False).logits
                 next_ids = logits[:, -1, :].argmax(dim=-1, keepdim=True)
-                expected.append(TokenEvent(request_id, next_ids.item(), token_index == token_limit - 1))
+                events.append(TokenEvent(request_id, next_ids.item(), token_index == token_limit - 1))
                 prompt = torch.cat((prompt, next_ids), dim=1)
+            expected.append(events)
 
-        cache_lengths = []
+        first, second, third = expected
+        rounds = [
+            [first[0]], [second[0]], [first[1], second[1]], [third[0]],
+            [first[2], third[1]], [first[3], third[2]], [first[4], third[3]], [third[4]],
+        ]
+        with patch("src.scheduler.step", wraps=step) as run_step:
+            self.assertEqual([scheduler.tick() for _ in rounds], rounds)
+            self.assertEqual(scheduler.tick(), [])
 
-        def track_step(model, input_ids, cache):
-            cache_lengths.append(cache.length)
-            return step(model, input_ids, cache)
+        caches = [call.args[2] for call in run_step.call_args_list]
+        self.assertIs(caches[1], caches[3])
+        self.assertIs(caches[1], caches[-1])
+        self.assertIs(caches[2].slot(1), caches[1])
 
-        with (
-            patch.object(self.model, "allocate_cache", wraps=self.model.allocate_cache) as allocate,
-            patch("src.scheduler.step", side_effect=track_step),
-        ):
-            self.assertEqual([scheduler.tick() for _ in expected], expected)
-            self.assertIsNone(scheduler.tick())
-            allocate.assert_called_once()
+    def test_scheduler_gives_decode_a_turn_between_short_prefills(self):
+        scheduler = Scheduler(self.model, capacity=4)
+        first = scheduler.submit([1], max_new_tokens=3)
+        second = scheduler.submit([2], max_new_tokens=1)
+        third = scheduler.submit([3], max_new_tokens=1)
 
-        self.assertEqual(cache_lengths, [0, 3, 4, 0, 2])
+        order = [scheduler.tick()[0].request_id for _ in range(5)]
+        self.assertEqual(order, [first, second, first, third, first])
+        self.assertEqual(scheduler.tick(), [])
 
     def test_scheduler_finishes_early_on_eos(self):
         prompt = self.tokens[:1]
         eos = self.model(prompt, last_token_only=True).logits.argmax(dim=-1).item()
-        scheduler = Scheduler(self.model, eos_token_id=eos)
+        scheduler = Scheduler(self.model, capacity=8, eos_token_id=eos)
         request_id = scheduler.submit(prompt[0].tolist(), max_new_tokens=4)
 
-        self.assertEqual(scheduler.tick(), TokenEvent(request_id, eos, finished=True))
-        self.assertIsNone(scheduler.tick())
+        self.assertEqual(scheduler.tick(), [TokenEvent(request_id, eos, finished=True)])
+        self.assertEqual(scheduler.tick(), [])
 
     def test_scheduler_rejects_invalid_requests_before_queueing(self):
-        scheduler = Scheduler(self.model)
+        scheduler = Scheduler(self.model, capacity=8)
         for prompt, limit, message in (
             ([], 1, "at least one token"),
             ([1], 0, "positive integer"),
-            ([1, 2], self.model.max_context_length, "context length"),
+            ([1, 2], 8, "cache slot capacity"),
             ([-1], 1, "model vocabulary"),
         ):
             with self.subTest(prompt=prompt, limit=limit), self.assertRaisesRegex(ValueError, message):
                 scheduler.submit(prompt, limit)
-        self.assertIsNone(scheduler.tick())
+        self.assertEqual(scheduler.tick(), [])
 
-    def test_scheduler_can_retry_a_failed_decode_step(self):
-        prompt = self.tokens[:1]
-        scheduler = Scheduler(self.model)
-        scheduler.submit(prompt[0].tolist(), max_new_tokens=2)
-        first = scheduler.tick()
-        context = torch.cat((prompt, torch.tensor([[first.token_id]])), dim=1)
-        expected = self.model(context, last_token_only=True).logits.argmax(dim=-1).item()
+    def test_scheduler_can_retry_a_failed_batched_decode_step(self):
+        scheduler = Scheduler(self.model, capacity=5)
+        prompts = [self.tokens[:1, :4], self.tokens[1:, :2]]
+        for prompt in prompts:
+            scheduler.submit(prompt[0].tolist(), max_new_tokens=2)
+
+        expected = []
+        for prompt in prompts:
+            (first,) = scheduler.tick()
+            context = torch.cat((prompt, torch.tensor([[first.token_id]])), dim=1)
+            token_id = self.model(context, last_token_only=True).logits.argmax(dim=-1).item()
+            expected.append(TokenEvent(first.request_id, token_id, finished=True))
 
         def fail_after_forward(model, input_ids, cache):
             step(model, input_ids, cache)
@@ -200,5 +219,5 @@ class LlamaInferenceTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "decode failed after forward"):
                 scheduler.tick()
 
-        self.assertEqual(scheduler.tick(), TokenEvent(first.request_id, expected, finished=True))
-        self.assertIsNone(scheduler.tick())
+        self.assertEqual(scheduler.tick(), expected)
+        self.assertEqual(scheduler.tick(), [])

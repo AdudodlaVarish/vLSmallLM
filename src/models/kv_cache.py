@@ -71,6 +71,11 @@ class KVCacheSlots:
         """Return a single-row cache for prefilling this slot."""
         return self._slots[index]
 
+    def reset_slot(self, index: int) -> None:
+        """Clear stale values so a shorter request can safely reuse the slot."""
+        self._storage[:, :, index].zero_()
+        self._slots[index].reset()
+
     @property
     def lengths(self) -> tuple[int, ...]:
         return tuple(slot.length for slot in self._slots)

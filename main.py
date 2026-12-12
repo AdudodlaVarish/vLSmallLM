@@ -20,11 +20,15 @@ def main() -> None:
     model = Llama(checkpoint_dir / "model.safetensors", device=device, dtype=dtype)
 
     prompt = "The capital of France is"
-    scheduler = Scheduler(model, eos_token_id=tokenizer.eos_token_id)
-    scheduler.submit(tokenizer.encode(prompt), max_new_tokens=30)
+    prompt_ids = tokenizer.encode(prompt)
+    max_new_tokens = 30
+    scheduler = Scheduler(
+        model, capacity=len(prompt_ids) + max_new_tokens - 1, eos_token_id=tokenizer.eos_token_id
+    )
+    scheduler.submit(prompt_ids, max_new_tokens)
     generated_ids = []
-    while (event := scheduler.tick()) is not None:
-        generated_ids.append(event.token_id)
+    while events := scheduler.tick():
+        generated_ids.extend(event.token_id for event in events)
 
     generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
     print(prompt + generated_text)
