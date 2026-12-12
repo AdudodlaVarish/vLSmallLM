@@ -114,3 +114,34 @@ Custom used 128-token chunks. Local vLLM checkout `c9f30c6ebc` (build `0.35.0rc1
 The custom engine's project environment (PyTorch 2.15.0+cu132) produced 64.74, 57.20, and 68.88 output tok/s on the same three workloads.
 
 [Benchmark runner](../benchmarks/compare_vllm.py)
+
+## Single-request decode profile
+
+Same model, precision, and GPU, with PyTorch 2.14.0+cu132. Batch size 1 with prefill excluded. Wall times are medians of five 32-step runs. Nsight Systems attributes GPU execution over 12 steps per prompt.
+
+| Prompt tokens | Scheduler (ms/token) | Direct runner with token readback (ms/token) | Direct runner with tokens kept on GPU (ms/token) |
+| ---: | ---: | ---: | ---: |
+| 128 | 14.95 | 14.96 | 14.01 |
+| 1,024 | 15.30 | 15.04 | 14.08 |
+
+| GPU work | 128 tokens (ms/token) | 1,024 tokens (ms/token) |
+| --- | ---: | ---: |
+| MLP | 6.82 | 7.01 |
+| Vocabulary projection | 2.22 | 2.27 |
+| QKV and attention output projections | 1.46 | 1.48 |
+| Attention scores and context | 0.16 | 0.40 |
+| KV writes | 0.05 | 0.05 |
+| Total GPU activity | 11.36 | 11.87 |
+
+Each step launched 741 kernels. Replaying one fixed-shape decode with CUDA Graphs took 12.25 ms versus 13.85 ms eager, an 11.5% reduction. This microbenchmark held the token and cache position fixed.
+
+### CUDA Graph replay with advancing positions
+
+Same setup. One request, 64 autoregressive decode steps, one GPU-to-CPU token readback per step. Medians of five runs after two warmups. Prefill and graph capture are outside the timer.
+
+| Prompt tokens | Current eager (ms/token) | Fixed-shape eager (ms/token) | Graph replay (ms/token) | Reduction vs. current |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 14.37 | 14.50 | 12.14 | 15.5% |
+| 1,024 | 14.83 | 14.82 | 12.50 | 15.7% |
+
+All greedy tokens matched. The GPU position advanced by 64 on each run, and the graph's KV cache matched fixed-shape eager bit for bit.
