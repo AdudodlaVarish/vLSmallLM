@@ -4,8 +4,8 @@ import torch
 from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 
-from src.engine import step
 from src.models.llama import Llama
+from src.scheduler import Scheduler
 
 
 def main() -> None:
@@ -20,16 +20,12 @@ def main() -> None:
     model = Llama(checkpoint_dir / "model.safetensors", device=device, dtype=dtype)
 
     prompt = "The capital of France is"
-    input_ids = torch.tensor([tokenizer.encode(prompt)], dtype=torch.long, device=model.device)
-    max_new_tokens = 30
-    cache = model.allocate_cache(batch_size=1, capacity=input_ids.size(1) + max_new_tokens - 1)
-    generated = []
-    for _ in range(max_new_tokens):
-        next_ids = step(model, input_ids, cache)
-        generated.append(next_ids)
-        input_ids = next_ids[:, None]
+    scheduler = Scheduler(model, eos_token_id=tokenizer.eos_token_id)
+    scheduler.submit(tokenizer.encode(prompt), max_new_tokens=30)
+    generated_ids = []
+    while (event := scheduler.tick()) is not None:
+        generated_ids.append(event.token_id)
 
-    generated_ids = torch.cat(generated).tolist()
     generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)
     print(prompt + generated_text)
 
