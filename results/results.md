@@ -70,3 +70,25 @@ Same model, precision, and GPU. A long prompt arrives after token 3 of a 128-tok
 | 2,048 | 474.70 → 49.96 | 457.36 → 588.14 | 49.77 → 54.92 |
 
 Arrows show whole-prompt prefill → 128-token chunks.
+
+### Chunk-size sweep
+
+Same model, precision, and GPU. The long prompt arrives after token 3 of a 128-token prompt. Output budgets are 72 and 16 tokens. Medians of five warmed runs per configuration in shuffled order. Throughput starts at the second arrival. Greedy tokens matched whole-prompt prefill in every run.
+
+[Pareto frontier plot](prefill-pareto.png)
+
+| Long prompt | Chunk tokens | Longest active-stream gap (ms) | New request TTFT (ms) | Output tok/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 32 | 33.00 | 871.75 | 59.46 |
+| 1,024 | 64 | 35.25 | 448.21 | 68.45 |
+| 1,024 | 128 | 41.35 | 262.86 | 72.44 |
+| 1,024 | 256 | 60.63 | 189.38 | 73.73 |
+| 1,024 | 512 | 105.20 | 168.62 | 73.36 |
+| 1,024 | Whole | 189.00 | 172.74 | 71.96 |
+| 2,048 | 32 | 33.95 | 1794.50 | 42.00 |
+| 2,048 | 64 | 36.56 | 933.39 | 56.85 |
+| 2,048 | 128 | 49.18 | 581.05 | 61.65 |
+| 2,048 | 256 | 80.49 | 461.13 | 61.74 |
+| 2,048 | 512 | 137.15 | 416.70 | 60.96 |
+| 2,048 | 1,024 | 249.54 | 415.05 | 59.99 |
+| 2,048 | Whole | 480.92 | 463.87 | 57.65 |
