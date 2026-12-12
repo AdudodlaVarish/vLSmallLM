@@ -158,7 +158,7 @@ def swiglu(
 
 
 class LlamaOutput(NamedTuple):
-    logits: Tensor
+    logits: Tensor | None
     cache: KVCache | KVCacheSlots | None
 
 
@@ -250,6 +250,7 @@ class Llama:
         cache: KVCache | KVCacheSlots | None = None,
         use_cache: bool = False,
         last_token_only: bool = False,
+        return_logits: bool = True,
     ) -> LlamaOutput:
         """Score a token batch, using one input token per slot for mixed-length decode."""
         if input_ids.ndim != 2 or input_ids.numel() == 0:
@@ -275,10 +276,12 @@ class Llama:
                 hidden_states, index, cos, sin, causal_mask, positions, cache
             )
 
-        if last_token_only:
-            hidden_states = hidden_states[:, -1:, :]
-        hidden_states = rms_norm(hidden_states, self.weights["model.norm.weight"], self.norm_eps)
-        logits = F.linear(hidden_states, self.lm_head_weight)
+        logits = None
+        if return_logits:
+            if last_token_only:
+                hidden_states = hidden_states[:, -1:, :]
+            hidden_states = rms_norm(hidden_states, self.weights["model.norm.weight"], self.norm_eps)
+            logits = F.linear(hidden_states, self.lm_head_weight)
         if use_cache:
             if isinstance(cache, KVCacheSlots):
                 cache.advance()

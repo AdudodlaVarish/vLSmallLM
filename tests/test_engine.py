@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import torch
 
-from src.engine import step
+from src.engine import prefill_chunk, step
 
 
 class StepTest(unittest.TestCase):
@@ -23,3 +23,11 @@ class StepTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "caller-owned KV cache"):
             step(model, torch.tensor([[1]]), None)
         model.assert_not_called()
+
+    def test_prefill_chunk_skips_logits(self):
+        model = Mock()
+        input_ids = torch.tensor([[1, 2]])
+        cache = object()
+
+        prefill_chunk(model, input_ids, cache)
+        model.assert_called_once_with(input_ids, cache=cache, use_cache=True, return_logits=False)

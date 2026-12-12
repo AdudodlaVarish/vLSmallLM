@@ -6,7 +6,7 @@ from itertools import count
 import torch
 from torch import Tensor
 
-from .engine import step
+from .engine import prefill_chunk, step
 from .models.llama import Llama
 
 
@@ -28,9 +28,19 @@ class _Request:
 class Scheduler:
     """Admit requests in FIFO order and decode up to two together."""
 
-    def __init__(self, model: Llama, *, capacity: int, eos_token_id: int | None = None):
+    def __init__(
+        self,
+        model: Llama,
+        *,
+        capacity: int,
+        eos_token_id: int | None = None,
+        prefill_chunk_size: int = 128,
+    ):
+        if not isinstance(prefill_chunk_size, int) or prefill_chunk_size < 1:
+            raise ValueError("prefill_chunk_size must be a positive integer")
         self._model = model
         self._eos_token_id = eos_token_id
+        self._prefill_chunk_size = prefill_chunk_size
         self._waiting: deque[_Request] = deque()
         self._active: list[_Request | None] = [None, None]
         self._request_ids = count()
@@ -59,31 +69,53 @@ class Scheduler:
         return request_id
 
     @torch.inference_mode()
-    def tick(self) -> list[TokenEvent]:
-        """Run one forward pass and return one event per request advanced."""
+    def tick(self) -> list[TokenEvent] | None:
+        """Run one forward pass. Return [] during intermediate prefill or None when idle."""
         active = [(slot, request) for slot, request in enumerate(self._active) if request is not None]
-        if self._waiting and len(active) < len(self._active) and not self._decode_next:
-            slot = self._active.index(None)
-            request = self._waiting[0]
-            input_ids = torch.tensor(
-                [request.prompt_ids], dtype=torch.long, device=self._model.device
-            )
-            events = self._step([(slot, request)], input_ids)
-            self._waiting.popleft()
-            # Give running requests a decode turn even if each new prompt finishes at prefill.
-            self._decode_next = bool(active)
-            return events
+        ready = [(slot, request) for slot, request in active if request.next_input_ids is not None]
+        if not self._decode_next:
+            for slot, request in active:
+                if request.next_input_ids is None:
+                    return self._prefill(slot, request, decode_ready=bool(ready))
 
-        if not active:
-            return []
+            if self._waiting and len(active) < len(self._active):
+                slot = self._active.index(None)
+                events = self._prefill(slot, self._waiting[0], decode_ready=bool(ready))
+                self._waiting.popleft()
+                return events
+
+        if not ready:
+            return None
 
         inputs = []
-        for _, request in active:
+        for _, request in ready:
             assert request.next_input_ids is not None
             inputs.append(request.next_input_ids)
         input_ids = inputs[0] if len(inputs) == 1 else torch.cat(inputs, dim=0)
-        events = self._step(active, input_ids)
+        events = self._step(ready, input_ids)
         self._decode_next = False
+        return events
+
+    def _prefill(self, slot: int, request: _Request, *, decode_ready: bool) -> list[TokenEvent]:
+        cache = self._cache.slot(slot)
+        start = cache.length
+        end = min(start + self._prefill_chunk_size, len(request.prompt_ids))
+        input_ids = torch.tensor(
+            [request.prompt_ids[start:end]], dtype=torch.long, device=self._model.device
+        )
+        if end == len(request.prompt_ids):
+            events = self._step([(slot, request)], input_ids)
+        else:
+            try:
+                prefill_chunk(self._model, input_ids, cache)
+            except Exception:
+                cache.length = start
+                raise
+            self._active[slot] = request
+            events = []
+
+        # Let ready requests decode between prompt chunks.
+        self._decode_next = decode_ready
         return events
 
     def _step(self, scheduled: list[tuple[int, _Request]], input_ids: Tensor) -> list[TokenEvent]:

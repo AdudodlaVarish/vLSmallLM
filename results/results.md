@@ -59,3 +59,14 @@ Same model, precision, and GPU. Three requests queued together with 128/1,024/38
 | --- | ---: | --- | ---: |
 | FIFO | 55.70 | 19.95 / 651.33 / 878.92 | 17.18 |
 | Two slots | 87.97 | 20.68 / 191.43 / 413.29 | 19.69 |
+
+## Chunked prefill
+
+Same model, precision, and GPU. A long prompt arrives after token 3 of a 128-token prompt. Output budgets are 32 and 16 tokens. Medians of five warmed runs. Greedy tokens matched.
+
+| Long prompt length | Longest gap in active stream (ms) | New request time to first token (ms) | Output tok/s |
+| ---: | ---: | ---: | ---: |
+| 1,024 | 187.01 → 40.35 | 168.47 → 264.81 | 71.50 → 73.52 |
+| 2,048 | 474.70 → 49.96 | 457.36 → 588.14 | 49.77 → 54.92 |
+
+Arrows show whole-prompt prefill → 128-token chunks.

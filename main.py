@@ -27,7 +27,7 @@ def main() -> None:
     )
     scheduler.submit(prompt_ids, max_new_tokens)
     generated_ids = []
-    while events := scheduler.tick():
+    while (events := scheduler.tick()) is not None:
         generated_ids.extend(event.token_id for event in events)
 
     generated_text = tokenizer.decode(generated_ids, skip_special_tokens=True)

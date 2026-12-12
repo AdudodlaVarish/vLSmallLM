@@ -11,5 +11,11 @@ def step(model: Llama, input_ids: Tensor, cache: KVCache | KVCacheSlots) -> Tens
     if cache is None:
         raise ValueError("step requires a caller-owned KV cache")
 
-    output = model(input_ids, cache=cache, use_cache=True, last_token_only=True)
-    return output.logits[:, -1, :].argmax(dim=-1)
+    logits = model(input_ids, cache=cache, use_cache=True, last_token_only=True).logits
+    assert logits is not None
+    return logits[:, -1, :].argmax(dim=-1)
+
+
+def prefill_chunk(model: Llama, input_ids: Tensor, cache: KVCache) -> None:
+    """Append an intermediate prompt chunk to the cache."""
+    model(input_ids, cache=cache, use_cache=True, return_logits=False)

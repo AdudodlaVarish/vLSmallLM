@@ -6,7 +6,7 @@ from unittest.mock import patch
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from src.engine import step
+from src.engine import prefill_chunk, step
 from src.models.llama import Llama
 from src.scheduler import Scheduler, TokenEvent
 
@@ -160,7 +160,7 @@ class LlamaInferenceTest(unittest.TestCase):
         ]
         with patch("src.scheduler.step", wraps=step) as run_step:
             self.assertEqual([scheduler.tick() for _ in rounds], rounds)
-            self.assertEqual(scheduler.tick(), [])
+            self.assertIsNone(scheduler.tick())
 
         caches = [call.args[2] for call in run_step.call_args_list]
         self.assertIs(caches[1], caches[3])
@@ -175,7 +175,60 @@ class LlamaInferenceTest(unittest.TestCase):
 
         order = [scheduler.tick()[0].request_id for _ in range(5)]
         self.assertEqual(order, [first, second, first, third, first])
+        self.assertIsNone(scheduler.tick())
+
+    def test_scheduler_interleaves_prefill_chunks_with_decode(self):
+        scheduler = Scheduler(self.model, capacity=8, prefill_chunk_size=2)
+        baseline = Scheduler(self.model, capacity=8)
+        short_prompt = self.tokens[0, :2].tolist()
+        long_prompt = self.tokens[1].tolist()
+
+        short = scheduler.submit(short_prompt, max_new_tokens=5)
+        rounds = [scheduler.tick()]
+        long = scheduler.submit(long_prompt, max_new_tokens=2)
+        with patch("src.scheduler.prefill_chunk", wraps=prefill_chunk) as append_chunk:
+            while (events := scheduler.tick()) is not None:
+                rounds.append(events)
+
+        self.assertEqual(
+            [[event.request_id for event in events] for events in rounds],
+            [[short], [], [short], [], [short], [long], [short, long], [short]],
+        )
+        self.assertEqual(
+            [call.args[1].tolist() for call in append_chunk.call_args_list],
+            [[long_prompt[:2]], [long_prompt[2:4]]],
+        )
+
+        baseline.submit(short_prompt, max_new_tokens=5)
+        (first,) = baseline.tick()
+        baseline.submit(long_prompt, max_new_tokens=2)
+        expected = {short: [first], long: []}
+        while (events := baseline.tick()) is not None:
+            for event in events:
+                expected[event.request_id].append(event)
+
+        for request_id in (short, long):
+            actual = [event for events in rounds for event in events if event.request_id == request_id]
+            self.assertEqual(actual, expected[request_id])
+
+    def test_scheduler_can_retry_a_failed_prefill_chunk(self):
+        scheduler = Scheduler(self.model, capacity=5, prefill_chunk_size=2)
+        prompt = self.tokens[:1]
+        request_id = scheduler.submit(prompt[0].tolist(), max_new_tokens=1)
+        expected = self.model(prompt, last_token_only=True).logits.argmax(dim=-1).item()
         self.assertEqual(scheduler.tick(), [])
+
+        def fail_after_forward(model, input_ids, cache):
+            prefill_chunk(model, input_ids, cache)
+            raise RuntimeError("prefill failed after forward")
+
+        with patch("src.scheduler.prefill_chunk", side_effect=fail_after_forward):
+            with self.assertRaisesRegex(RuntimeError, "prefill failed after forward"):
+                scheduler.tick()
+
+        self.assertEqual(scheduler.tick(), [])
+        self.assertEqual(scheduler.tick(), [TokenEvent(request_id, expected, finished=True)])
+        self.assertIsNone(scheduler.tick())
 
     def test_scheduler_finishes_early_on_eos(self):
         prompt = self.tokens[:1]
@@ -184,7 +237,7 @@ class LlamaInferenceTest(unittest.TestCase):
         request_id = scheduler.submit(prompt[0].tolist(), max_new_tokens=4)
 
         self.assertEqual(scheduler.tick(), [TokenEvent(request_id, eos, finished=True)])
-        self.assertEqual(scheduler.tick(), [])
+        self.assertIsNone(scheduler.tick())
 
     def test_scheduler_rejects_invalid_requests_before_queueing(self):
         scheduler = Scheduler(self.model, capacity=8)
@@ -196,7 +249,7 @@ class LlamaInferenceTest(unittest.TestCase):
         ):
             with self.subTest(prompt=prompt, limit=limit), self.assertRaisesRegex(ValueError, message):
                 scheduler.submit(prompt, limit)
-        self.assertEqual(scheduler.tick(), [])
+        self.assertIsNone(scheduler.tick())
 
     def test_scheduler_can_retry_a_failed_batched_decode_step(self):
         scheduler = Scheduler(self.model, capacity=5)
@@ -220,4 +273,4 @@ class LlamaInferenceTest(unittest.TestCase):
                 scheduler.tick()
 
         self.assertEqual(scheduler.tick(), expected)
-        self.assertEqual(scheduler.tick(), [])
+        self.assertIsNone(scheduler.tick())
