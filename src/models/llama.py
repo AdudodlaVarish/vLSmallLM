@@ -10,21 +10,6 @@ from torch import Tensor
 from .kv_cache import KVCache
 
 
-def load_weight(checkpoint_path: str, key: str) -> Tensor:
-    with safe_open(
-        checkpoint_path,
-        framework="pt",
-        device="cpu",
-    ) as f:
-        return f.get_tensor(key)
-
-
-def load_token_embeddings(checkpoint_path: str) -> Tensor:
-    return load_weight(
-        checkpoint_path, "model.embed_tokens.weight"
-    )
-
-
 def embed_tokens(input_ids: Tensor, weight: Tensor) -> Tensor:
     return F.embedding(input_ids, weight)
 
@@ -259,6 +244,7 @@ class Llama:
         *,
         cache: KVCache | None = None,
         use_cache: bool = False,
+        last_token_only: bool = False,
     ) -> LlamaOutput:
         """Score an unpadded token batch, optionally extending a KV cache in place."""
         if input_ids.ndim != 2 or input_ids.numel() == 0:
@@ -279,6 +265,8 @@ class Llama:
                 hidden_states, index, cos, sin, causal_mask, cache
             )
 
+        if last_token_only:
+            hidden_states = hidden_states[:, -1:, :]
         hidden_states = rms_norm(hidden_states, self.weights["model.norm.weight"], self.norm_eps)
         logits = F.linear(hidden_states, self.lm_head_weight)
         if use_cache and cache is not None:

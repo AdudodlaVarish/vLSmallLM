@@ -5,25 +5,37 @@ from time import perf_counter
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from engine import cached_generate, generate
 
-
+@torch.inference_mode()
 def timed_generate(model, prompt_ids, max_new_tokens, *, use_cache):
     device = model.device
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     start = perf_counter()
-    if use_cache:
-        generated_ids, _ = cached_generate(model, prompt_ids, max_new_tokens)
-    else:
-        generated_ids = generate(model, prompt_ids, max_new_tokens)
+    input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+    cache = None
+    generated = []
+    for _ in range(max_new_tokens):
+        output = model(input_ids=input_ids, cache=cache, use_cache=use_cache)
+        next_ids = output.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+        generated.append(next_ids)
+        if use_cache:
+            cache = output.cache
+            input_ids = next_ids
+        else:
+            input_ids = torch.cat((input_ids, next_ids), dim=1)
+        del output
+
+    generated_ids = torch.cat(generated, dim=1).squeeze(0).tolist() if generated else []
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     return len(generated_ids), perf_counter() - start
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare uncached and cached generation")
+    parser = argparse.ArgumentParser(
+        description="Compare Transformers generation with and without a KV cache"
+    )
     parser.add_argument("--model", default="meta-llama/Llama-3.2-1B")
     parser.add_argument("--prompt", default="The capital of France is")
     parser.add_argument("--max-new-tokens", type=int, default=32)

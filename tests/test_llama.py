@@ -5,8 +5,8 @@ from tempfile import TemporaryDirectory
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from engine import batched_generate
-from models.llama import Llama
+from src.engine import step
+from src.models.llama import Llama
 
 
 class LlamaInferenceTest(unittest.TestCase):
@@ -44,6 +44,8 @@ class LlamaInferenceTest(unittest.TestCase):
         full = self.model(self.tokens)
         self.assertIsNone(full.cache)
         torch.testing.assert_close(full.logits, expected)
+        last_only = self.model(self.tokens, last_token_only=True)
+        torch.testing.assert_close(last_only.logits, expected[:, -1:, :])
 
         cache = self.model.allocate_cache(batch_size=2, capacity=5)
         prefix = self.model(self.tokens[:, :2], cache=cache, use_cache=True)
@@ -66,7 +68,7 @@ class LlamaInferenceTest(unittest.TestCase):
         pointer = cache[0][0].data_ptr()
 
         with self.assertRaisesRegex(ValueError, "KV cache needs 6 token slots"):
-            batched_generate(self.model, self.tokens[:, 2:], max_new_tokens=2, cache=cache)
+            step(self.model, self.tokens[:, :4], cache)
         self.assertEqual(cache.length, 2)
         torch.testing.assert_close(cache[0][0], initial_keys)
 
@@ -76,17 +78,16 @@ class LlamaInferenceTest(unittest.TestCase):
         self.assertEqual(cache.length, 5)
         self.assertEqual(cache[0][0].data_ptr(), pointer)
 
-    def test_generation_preallocates_and_can_resume(self):
-        prompt = self.tokens[:, :2]
-        expected, _ = batched_generate(self.model, prompt, max_new_tokens=6)
+    @torch.inference_mode()
+    def test_step_prefills_and_decodes_in_the_same_cache(self):
+        input_ids = self.tokens[:, :2]
+        context = input_ids
+        cache = self.model.allocate_cache(batch_size=2, capacity=4)
 
-        first, cache = batched_generate(self.model, prompt, max_new_tokens=2)
-        self.assertEqual(cache.capacity, 3)
-        self.assertEqual(cache.length, 3)
-
-        rest, returned_cache = batched_generate(
-            self.model, first[:, -1:], max_new_tokens=4, cache=cache
-        )
-        torch.testing.assert_close(torch.cat((first, rest), dim=1), expected)
-        self.assertIs(returned_cache, cache)
-        self.assertEqual(cache.length, 7)
+        for expected_length in range(2, 5):
+            expected_logits = self.reference(context, use_cache=False).logits
+            next_ids = step(self.model, input_ids, cache)
+            torch.testing.assert_close(next_ids, expected_logits[:, -1, :].argmax(dim=-1))
+            self.assertEqual(cache.length, expected_length)
+            input_ids = next_ids[:, None]
+            context = torch.cat((context, input_ids), dim=1)

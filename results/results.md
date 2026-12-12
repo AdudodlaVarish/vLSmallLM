@@ -32,3 +32,12 @@ Medians of three warmed decode runs per path in alternating order. Seeded prompt
 
 The batch 8 / 4,096 / 128 case was retried with one cache path resident at a time.
 A seven-run repeat at batch 2 / 1,024 / 64 went from 24.53 to 21.84 ms/step (11.0% lower).
+
+## Last-token logits
+
+Same model, precision, and GPU. Medians of five warmed prefill runs per path with a preallocated cache. Greedy tokens matched.
+
+| Batch | Prompt tokens per sequence | Prefill time (ms) | Logits (MiB) | Peak extra allocation (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 128 | 22.20 → 21.21 | 31.31 → 0.24 | 40.67 → 17.17 |
+| 4 | 1,024 | 810.61 → 734.00 | 1,002.00 → 0.98 | 1,089.26 → 1,089.26 |
