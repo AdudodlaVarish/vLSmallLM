@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from torch import Tensor
 
-from .kv_cache import KVCache
+from .kv_cache import KVCache, KVCacheSlots
 
 
 def embed_tokens(input_ids: Tensor, weight: Tensor) -> Tensor:
@@ -159,7 +159,7 @@ def swiglu(
 
 class LlamaOutput(NamedTuple):
     logits: Tensor
-    cache: KVCache | None
+    cache: KVCache | KVCacheSlots | None
 
 
 class Llama:
@@ -207,22 +207,27 @@ class Llama:
         ).to(self.device)
 
     def _cache_shape(self, batch_size: int, capacity: int) -> tuple[int, ...]:
+        if batch_size < 1 or not 1 <= capacity <= self.max_context_length:
+            raise ValueError(
+                f"KV cache requires a positive batch size and capacity from 1 to "
+                f"{self.max_context_length}"
+            )
         return (self.num_layers, 2, batch_size, self.num_kv_heads, capacity, self.head_dim)
 
     def allocate_cache(
         self, batch_size: int, capacity: int, *, growable: bool = False
     ) -> KVCache:
         """Reserve token capacity per sequence on this model's device and dtype."""
-        if batch_size < 1 or not 1 <= capacity <= self.max_context_length:
-            raise ValueError(
-                f"KV cache requires a positive batch size and capacity from 1 to "
-                f"{self.max_context_length}"
-            )
         return KVCache(
             self.embedding_weight.new_empty(self._cache_shape(batch_size, capacity)),
             max_capacity=self.max_context_length,
             growable=growable,
         )
+
+    def allocate_cache_slots(self, batch_size: int, capacity: int) -> KVCacheSlots:
+        """Reserve fixed slots for separately prefilled sequences."""
+        # Masked values still participate in the value matmul and must be initialized.
+        return KVCacheSlots(self.embedding_weight.new_zeros(self._cache_shape(batch_size, capacity)))
 
     def reserve_cache(
         self, batch_size: int, tokens_to_append: int, cache: KVCache | None = None
@@ -242,36 +247,63 @@ class Llama:
         self,
         input_ids: Tensor,
         *,
-        cache: KVCache | None = None,
+        cache: KVCache | KVCacheSlots | None = None,
         use_cache: bool = False,
         last_token_only: bool = False,
     ) -> LlamaOutput:
-        """Score an unpadded token batch, optionally extending a KV cache in place."""
+        """Score a token batch, using one input token per slot for mixed-length decode."""
         if input_ids.ndim != 2 or input_ids.numel() == 0:
             raise ValueError("input_ids must be a non-empty [batch_size, sequence_length] tensor")
         batch_size, sequence_length = input_ids.shape
-        if use_cache or cache is not None:
-            cache = self.reserve_cache(batch_size, sequence_length, cache)
+        if isinstance(cache, KVCacheSlots):
+            positions, causal_mask = self._slotted_decode_positions(
+                cache, batch_size, sequence_length
+            )
+        else:
+            if use_cache or cache is not None:
+                cache = self.reserve_cache(batch_size, sequence_length, cache)
 
-        past_length = cache.length if cache is not None else 0
-        total_length = past_length + sequence_length
-        positions = torch.arange(past_length, total_length, device=self.device)
-        # Each query can see the cached prefix and tokens through its own position.
-        causal_mask = torch.arange(total_length, device=self.device) > positions[:, None]
+            past_length = cache.length if cache is not None else 0
+            total_length = past_length + sequence_length
+            positions = torch.arange(past_length, total_length, device=self.device)[None, :]
+            causal_mask = torch.arange(total_length, device=self.device) > positions[0, :, None]
+
         hidden_states = embed_tokens(input_ids.to(self.device), self.embedding_weight)
-        cos, sin = rope_cos_sin(positions[None, :], self.inv_freq, hidden_states.dtype)
+        cos, sin = rope_cos_sin(positions, self.inv_freq, hidden_states.dtype)
         for index in range(self.num_layers):
             hidden_states = self._decoder_layer(
-                hidden_states, index, cos, sin, causal_mask, cache
+                hidden_states, index, cos, sin, causal_mask, positions, cache
             )
 
         if last_token_only:
             hidden_states = hidden_states[:, -1:, :]
         hidden_states = rms_norm(hidden_states, self.weights["model.norm.weight"], self.norm_eps)
         logits = F.linear(hidden_states, self.lm_head_weight)
-        if use_cache and cache is not None:
-            cache.length = total_length
+        if use_cache:
+            if isinstance(cache, KVCacheSlots):
+                cache.advance()
+            elif cache is not None:
+                cache.length += sequence_length
         return LlamaOutput(logits, cache if use_cache else None)
+
+    def _slotted_decode_positions(
+        self, cache: KVCacheSlots, batch_size: int, sequence_length: int
+    ) -> tuple[Tensor, Tensor]:
+        lengths = cache.lengths
+        if sequence_length != 1 or len(lengths) != batch_size:
+            raise ValueError("slotted decode requires one input token per cache slot")
+        if not all(lengths):
+            raise ValueError("prefill each cache slot before batched decode")
+
+        first_slot = cache.slot(0)
+        if not first_slot.matches(self._cache_shape(1, first_slot.capacity), self.embedding_weight):
+            raise ValueError("KV cache slots must match the model shape, device, and dtype")
+        key_length = max(lengths) + 1
+        first_slot.reserve(key_length)
+
+        positions = torch.tensor(lengths).to(self.device, non_blocking=True)[:, None]
+        causal_mask = torch.arange(key_length, device=self.device) > positions[:, None, :, None]
+        return positions, causal_mask
 
     def _decoder_layer(
         self,
@@ -280,7 +312,8 @@ class Llama:
         cos: Tensor,
         sin: Tensor,
         causal_mask: Tensor,
-        cache: KVCache | None,
+        positions: Tensor,
+        cache: KVCache | KVCacheSlots | None,
     ) -> Tensor:
         weights = self.weights
         layer = f"model.layers.{index}"
@@ -297,7 +330,9 @@ class Llama:
             self.num_kv_heads,
         )
         q, k = apply_rope(q, k, cos, sin)
-        if cache is not None:
+        if isinstance(cache, KVCacheSlots):
+            k, v = cache.write(index, k, v, positions, causal_mask.size(-1))
+        elif cache is not None:
             k, v = cache.write(index, k, v)
 
         context = grouped_query_attention(q, k, v, causal_mask)

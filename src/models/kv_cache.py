@@ -51,3 +51,39 @@ class KVCache:
 
     def reset(self) -> None:
         self.length = 0
+
+
+class KVCacheSlots:
+    """Fixed cache slots with independent lengths and shared batched storage."""
+
+    def __init__(self, storage: Tensor):
+        self._storage = storage
+        self._slots = tuple(
+            KVCache(
+                storage.narrow(2, index, 1),
+                max_capacity=storage.size(-2),
+                growable=False,
+            )
+            for index in range(storage.size(2))
+        )
+
+    def slot(self, index: int) -> KVCache:
+        """Return a single-row cache for prefilling this slot."""
+        return self._slots[index]
+
+    @property
+    def lengths(self) -> tuple[int, ...]:
+        return tuple(slot.length for slot in self._slots)
+
+    def write(
+        self, layer: int, key: Tensor, value: Tensor, positions: Tensor, key_length: int
+    ) -> tuple[Tensor, Tensor]:
+        keys, values = self._storage[layer].unbind(dim=0)
+        indices = positions[:, None, :, None].expand_as(key)
+        keys.scatter_(-2, indices, key)
+        values.scatter_(-2, indices, value)
+        return keys[..., :key_length, :], values[..., :key_length, :]
+
+    def advance(self) -> None:
+        for slot in self._slots:
+            slot.length += 1

@@ -94,6 +94,47 @@ class LlamaInferenceTest(unittest.TestCase):
             input_ids = next_ids[:, None]
             context = torch.cat((context, input_ids), dim=1)
 
+    def test_mixed_length_batch_matches_separate_decoding(self):
+        slots = self.model.allocate_cache_slots(batch_size=2, capacity=8)
+        contexts = [self.tokens[:1, :2], self.tokens[1:, :5]]
+        first_tokens = [
+            step(self.model, prompt, slots.slot(row)) for row, prompt in enumerate(contexts)
+        ]
+        next_ids = torch.cat(first_tokens)[:, None]
+        storage = [slots.slot(row)[0][0].data_ptr() for row in range(2)]
+        self.assertEqual(slots.lengths, (2, 5))
+
+        for offset in range(1, 4):
+            contexts = [
+                torch.cat((context, next_ids[row:row + 1]), dim=1)
+                for row, context in enumerate(contexts)
+            ]
+            expected = torch.cat([
+                self.model(context, last_token_only=True).logits for context in contexts
+            ])
+            output = self.model(next_ids, cache=slots, use_cache=True, last_token_only=True)
+            torch.testing.assert_close(output.logits, expected)
+            self.assertIs(output.cache, slots)
+            self.assertEqual(slots.lengths, (2 + offset, 5 + offset))
+            next_ids = output.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+
+        self.assertEqual([slots.slot(row)[0][0].data_ptr() for row in range(2)], storage)
+
+    def test_mixed_length_decode_rejects_invalid_slot_state(self):
+        slots = self.model.allocate_cache_slots(batch_size=2, capacity=3)
+        step(self.model, self.tokens[:1, :3], slots.slot(0))
+
+        with self.assertRaisesRegex(ValueError, "one input token per cache slot"):
+            step(self.model, self.tokens[:, :2], slots)
+        with self.assertRaisesRegex(ValueError, "prefill each cache slot"):
+            step(self.model, self.tokens[:, :1], slots)
+        self.assertEqual(slots.lengths, (3, 0))
+
+        step(self.model, self.tokens[1:, :2], slots.slot(1))
+        with self.assertRaisesRegex(ValueError, "KV cache needs 4 token slots"):
+            step(self.model, self.tokens[:, :1], slots)
+        self.assertEqual(slots.lengths, (3, 2))
+
     @torch.inference_mode()
     def test_scheduler_runs_requests_in_order_and_reuses_the_cache(self):
         scheduler = Scheduler(self.model)

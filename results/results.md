@@ -41,3 +41,12 @@ Same model, precision, and GPU. Medians of five warmed prefill runs per path wit
 | ---: | ---: | ---: | ---: | ---: |
 | 1 | 128 | 22.20 → 21.21 | 31.31 → 0.24 | 40.67 → 17.17 |
 | 4 | 1,024 | 810.61 → 734.00 | 1,002.00 → 0.98 | 1,089.26 → 1,089.26 |
+
+## Mixed-length batched decode
+
+Same model, precision, and GPU. Two requests, 32 output tokens each, with separate prompt prefill. Medians of five warmed runs including prefill. Greedy tokens matched FIFO.
+
+| Prompt lengths | FIFO (output tok/s) | Batched (output tok/s) | Speedup |
+| --- | ---: | ---: | ---: |
+| 128 and 1,024 | 58.35 | 97.12 | 1.66× |
+| 512 and 2,048 | 44.03 | 63.58 | 1.44× |

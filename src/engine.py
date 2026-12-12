@@ -1,12 +1,12 @@
 import torch
 from torch import Tensor
 
-from .models.kv_cache import KVCache
+from .models.kv_cache import KVCache, KVCacheSlots
 from .models.llama import Llama
 
 
 @torch.inference_mode()
-def step(model: Llama, input_ids: Tensor, cache: KVCache) -> Tensor:
+def step(model: Llama, input_ids: Tensor, cache: KVCache | KVCacheSlots) -> Tensor:
     """Append a prompt or decode token to the cache and select one token per row."""
     if cache is None:
         raise ValueError("step requires a caller-owned KV cache")
