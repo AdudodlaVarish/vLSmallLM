@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from torch import Tensor
 
-from .kv_cache import KVCache, KVCacheSlots
+from .kv_cache import FixedDecodeSlot, KVCache, KVCacheSlots
 
 
 def embed_tokens(input_ids: Tensor, weight: Tensor) -> Tensor:
@@ -292,6 +292,10 @@ class Llama:
     def _slotted_decode_positions(
         self, cache: KVCacheSlots, batch_size: int, sequence_length: int
     ) -> tuple[Tensor, Tensor]:
+        if isinstance(cache, FixedDecodeSlot):
+            positions = cache.position
+            return positions, cache.key_indices > positions[:, None, :, None]
+
         lengths = cache.lengths
         if sequence_length != 1 or len(lengths) != batch_size:
             raise ValueError("slotted decode requires one input token per cache slot")

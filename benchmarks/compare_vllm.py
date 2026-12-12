@@ -21,12 +21,15 @@ SECOND_ARRIVAL_TOKEN = 3
 CUSTOM_CHUNK_SIZE = 128
 
 
-def make_custom(checkpoint: Path, capacity: int):
+def make_custom(checkpoint: Path, capacity: int, *, use_cuda_graphs: bool):
     from src.models.llama import Llama
     from src.scheduler import Scheduler
 
     model = Llama(checkpoint / "model.safetensors", device="cuda", dtype=torch.float16)
-    scheduler = Scheduler(model, capacity=capacity, prefill_chunk_size=CUSTOM_CHUNK_SIZE)
+    scheduler = Scheduler(
+        model, capacity=capacity, prefill_chunk_size=CUSTOM_CHUNK_SIZE,
+        use_cuda_graphs=use_cuda_graphs,
+    )
 
     def tick():
         return [
@@ -34,7 +37,9 @@ def make_custom(checkpoint: Path, capacity: int):
             for event in scheduler.tick() or []
         ]
 
-    return scheduler.submit, tick, {"prefill_chunk_size": CUSTOM_CHUNK_SIZE}
+    return scheduler.submit, tick, {
+        "prefill_chunk_size": CUSTOM_CHUNK_SIZE, "cuda_graphs": use_cuda_graphs,
+    }
 
 
 def make_vllm(checkpoint: Path, capacity: int, token_budget: int | None):
@@ -134,18 +139,21 @@ def main() -> None:
     parser.add_argument("backend", choices=("custom", "vllm"))
     parser.add_argument("checkpoint", type=Path, help="Local Llama 3.2 1B checkpoint directory")
     parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--custom-eager", action="store_true", help="Disable CUDA Graphs on the custom backend")
     parser.add_argument("--vllm-token-budget", type=int, help="Override vLLM's tokens per scheduler step")
     parser.add_argument("--output", type=Path, required=True, help="Write JSON timings and token IDs here")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    if args.custom_eager and args.backend != "custom":
+        parser.error("--custom-eager requires the custom backend")
     if args.vllm_token_budget is not None and (args.backend != "vllm" or args.vllm_token_budget < 1):
         parser.error("--vllm-token-budget requires the vllm backend and a positive token budget")
 
     capacity = max(length + budget for workload in WORKLOADS.values() for length, budget in workload)
     checkpoint = args.checkpoint.resolve()
     if args.backend == "custom":
-        submit, tick, metadata = make_custom(checkpoint, capacity)
+        submit, tick, metadata = make_custom(checkpoint, capacity, use_cuda_graphs=not args.custom_eager)
     else:
         submit, tick, metadata = make_vllm(checkpoint, capacity, args.vllm_token_budget)
     metadata.update(backend=args.backend, torch=torch.__version__, gpu=torch.cuda.get_device_name())

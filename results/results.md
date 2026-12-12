@@ -145,3 +145,15 @@ Same setup. One request, 64 autoregressive decode steps, one GPU-to-CPU token re
 | 1,024 | 14.83 | 14.82 | 12.50 | 15.7% |
 
 All greedy tokens matched. The GPU position advanced by 64 on each run, and the graph's KV cache matched fixed-shape eager bit for bit.
+
+### CUDA Graphs in the scheduler
+
+Same model, GPU, and PyTorch. Reused the offline vLLM workloads with a 2,080-token slot capacity. Medians of five runs after two warmups. Greedy outputs matched eager in every run.
+
+| Workload | Output tok/s, eager → graph | p95 inter-token gap (ms), eager → graph | TTFT by request (ms), eager → graph |
+| --- | ---: | ---: | ---: |
+| 128 → 64 | 66.74 → 76.94 | 16.97 → 13.47 | 19.84 → 21.24 |
+| 1,024 → 64 | 57.68 → 65.42 | 16.49 → 13.45 | 171.00 → 171.60 |
+| 128 → 64 + 2,048 → 32 | 71.47 → 74.00 | 40.14 → 39.07 | 20.66 / 590.93 → 20.01 / 577.65 |
+
+Scheduler initialization with the model already loaded took 15 ms eager and 531 ms with graph warmup and capture in one startup measurement.

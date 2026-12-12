@@ -6,6 +6,7 @@ from itertools import count
 import torch
 from torch import Tensor
 
+from .cuda_graph import CUDADecodeGraph
 from .engine import prefill_chunk, step
 from .models.llama import Llama
 
@@ -35,6 +36,7 @@ class Scheduler:
         capacity: int,
         eos_token_id: int | None = None,
         prefill_chunk_size: int = 128,
+        use_cuda_graphs: bool = True,
     ):
         if not isinstance(prefill_chunk_size, int) or prefill_chunk_size < 1:
             raise ValueError("prefill_chunk_size must be a positive integer")
@@ -45,6 +47,11 @@ class Scheduler:
         self._active: list[_Request | None] = [None, None]
         self._request_ids = count()
         self._cache = model.allocate_cache_slots(batch_size=len(self._active), capacity=capacity)
+        self._decode_graphs = (
+            tuple(CUDADecodeGraph(model, self._cache, slot) for slot in range(len(self._active)))
+            if use_cuda_graphs and model.device.type == "cuda"
+            else ()
+        )
         self._decode_next = False
 
     def submit(self, prompt_ids: Sequence[int], max_new_tokens: int) -> int:
@@ -122,8 +129,12 @@ class Scheduler:
         slots = [self._cache.slot(slot) for slot, _ in scheduled]
         cache = slots[0] if len(slots) == 1 else self._cache
         past_lengths = [slot.length for slot in slots]
+        first_index, first_request = scheduled[0]
         try:
-            next_ids = step(self._model, input_ids, cache)
+            if self._decode_graphs and len(slots) == 1 and first_request.next_input_ids is not None:
+                next_ids = self._decode_graphs[first_index].replay(input_ids)
+            else:
+                next_ids = step(self._model, input_ids, cache)
             token_ids = next_ids.tolist()
         except Exception:
             for slot, length in zip(slots, past_lengths):

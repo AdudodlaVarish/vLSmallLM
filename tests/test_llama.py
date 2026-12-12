@@ -37,7 +37,8 @@ class LlamaInferenceTest(unittest.TestCase):
         directory = TemporaryDirectory()
         cls.addClassCleanup(directory.cleanup)
         cls.reference.save_pretrained(directory.name)
-        cls.model = Llama(Path(directory.name) / "model.safetensors")
+        cls.checkpoint = Path(directory.name) / "model.safetensors"
+        cls.model = Llama(cls.checkpoint)
         cls.tokens = torch.tensor([[1, 3, 5, 7, 9], [2, 4, 6, 8, 10]])
 
     @torch.inference_mode()
@@ -176,6 +177,47 @@ class LlamaInferenceTest(unittest.TestCase):
         order = [scheduler.tick()[0].request_id for _ in range(5)]
         self.assertEqual(order, [first, second, first, third, first])
         self.assertIsNone(scheduler.tick())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_graph_decode_matches_eager_when_requests_join_and_leave(self):
+        model = Llama(self.checkpoint, device="cuda", dtype=torch.float16)
+        graph = Scheduler(model, capacity=8, prefill_chunk_size=2)
+        eager = Scheduler(model, capacity=8, prefill_chunk_size=2, use_cuda_graphs=False)
+
+        def submit(prompt, max_new_tokens):
+            self.assertEqual(graph.submit(prompt, max_new_tokens), eager.submit(prompt, max_new_tokens))
+
+        def tick(lengths):
+            self.assertEqual(graph.tick(), eager.tick())
+            self.assertEqual(graph._cache.lengths, lengths)
+            self.assertEqual(eager._cache.lengths, lengths)
+            for slot in range(2):
+                for graph_layer, eager_layer in zip(graph._cache.slot(slot), eager._cache.slot(slot)):
+                    torch.testing.assert_close(graph_layer, eager_layer, atol=0.003, rtol=0.02)
+
+        first, second = graph._decode_graphs
+        with (
+            patch.object(first, "replay", wraps=first.replay) as first_replay,
+            patch.object(second, "replay", wraps=second.replay) as second_replay,
+        ):
+            submit([1, 3, 5], 6)
+            for lengths in ((2, 0), (3, 0), (4, 0)):
+                tick(lengths)
+
+            submit([2, 4, 6, 8], 2)
+            for lengths in ((4, 2), (5, 2), (5, 4), (6, 0), (7, 0), (0, 0)):
+                tick(lengths)
+            self.assertEqual(first_replay.call_count, 4)
+            second_replay.assert_not_called()
+
+            submit([5, 7], 2)
+            submit([6, 8], 3)
+            for lengths in ((2, 0), (2, 2), (0, 3), (0, 0)):
+                tick(lengths)
+            self.assertEqual(first_replay.call_count, 4)
+            second_replay.assert_called_once()
+            self.assertIsNone(graph.tick())
+            self.assertIsNone(eager.tick())
 
     def test_scheduler_interleaves_prefill_chunks_with_decode(self):
         scheduler = Scheduler(self.model, capacity=8, prefill_chunk_size=2)

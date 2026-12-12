@@ -1,3 +1,4 @@
+import torch
 from torch import Tensor
 
 
@@ -92,3 +93,16 @@ class KVCacheSlots:
     def advance(self) -> None:
         for slot in self._slots:
             slot.length += 1
+
+
+class FixedDecodeSlot(KVCacheSlots):
+    """One slot with graph-stable storage and a GPU position input."""
+
+    def __init__(self, slots: KVCacheSlots, index: int):
+        self._storage = slots._storage.narrow(2, index, 1)
+        self._slots = (slots.slot(index),)
+        self.position = torch.zeros((1, 1), dtype=torch.long, device=self._storage.device)
+        self.key_indices = torch.arange(self._storage.size(-2), device=self._storage.device)
+
+    def advance(self) -> None:
+        """The graph runner updates the shared slot length after replay."""
